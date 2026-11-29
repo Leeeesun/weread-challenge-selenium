@@ -1,0 +1,410 @@
+name: WeRead Challenge Auto Read
+
+on:
+  schedule:
+    # UTC 00:00, 06:00, 12:00, 18:00 (Beijing Time 08:00, 14:00, 20:00, 02:00)
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weread-challenge-run
+  cancel-in-progress: false
+
+jobs:
+  weread-read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+
+    services:
+      selenium:
+        image: selenium/standalone-chromium:latest
+        ports:
+          - 4444:4444
+        env:
+          SE_ENABLE_TRACING: "false"
+          SE_BIND_HOST: "false"
+          SE_JAVA_DISABLE_HOSTNAME_VERIFICATION: "false"
+        options: >-
+          --shm-size=2g
+          --health-cmd="curl -fsS http://localhost:4444/status"
+          --health-interval=5s
+          --health-timeout=10s
+          --health-retries=15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Restore cookies from WEREAD_COOKIES_B64 secret
+        id: restore_cookies
+        env:
+          WEREAD_DATA_DIR: .weread
+          WEREAD_COOKIES_B64: ${{ secrets.WEREAD_COOKIES_B64 }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_SERVER: ${{ secrets.BARK_SERVER }}
+        run: |
+          set -euo pipefail
+          [ -n "${BARK_KEY:-}" ] || unset BARK_KEY
+          [ -n "${BARK_SERVER:-}" ] || unset BARK_SERVER
+          node - <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const http = require('http');
+          const https = require('https');
+
+          const dataDir = path.resolve(process.env.WEREAD_DATA_DIR || '.weread');
+          const cookiePath = path.join(dataDir, 'cookies.json');
+          const logPath = path.join(dataDir, 'output.log');
+
+          fs.mkdirSync(dataDir, { recursive: true });
+
+          function writeLog(message) {
+            const line = `[ACTIONS][${new Date().toISOString()}]: ${message}`;
+            fs.appendFileSync(logPath, line + '\n', 'utf8');
+            return line;
+          }
+
+          async function sendBarkAlert(title, body, subtitle) {
+            const barkKey = (process.env.BARK_KEY || '').trim();
+            if (!barkKey) {
+              return;
+            }
+            const server = ((process.env.BARK_SERVER || '').trim() || 'https://api.day.app').replace(/\/+$/, '');
+            let targetUrl;
+            try {
+              targetUrl = new URL(`${server}/${encodeURIComponent(barkKey)}`);
+            } catch (_) {
+              console.error(writeLog('Bark 提醒跳过：BARK_SERVER 格式无效。'));
+              return;
+            }
+            const payload = JSON.stringify({
+              title,
+              body,
+              subtitle,
+              group: 'WeRead-Challenge',
+              level: 'critical',
+              sound: 'alarm',
+            });
+            const client = targetUrl.protocol === 'https:' ? https : http;
+            await new Promise((resolve) => {
+              const req = client.request(
+                {
+                  hostname: targetUrl.hostname,
+                  port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
+                  path: targetUrl.pathname + targetUrl.search,
+                  method: 'POST',
+                  timeout: 10000,
+                  headers: {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Content-Length': Buffer.byteLength(payload),
+                    'User-Agent': 'WeRead-Actions/1.0',
+                  },
+                },
+                (res) => {
+                  res.resume();
+                  res.on('end', () => {
+                    if (res.statusCode >= 200 && res.statusCode < 300) {
+                      console.log(writeLog('已发送 Bark 提醒通知。'));
+                    } else {
+                      console.error(writeLog(`Bark 提醒发送失败（HTTP ${res.statusCode}）。`));
+                    }
+                    resolve();
+                  });
+                }
+              );
+              req.on('timeout', () => {
+                req.destroy();
+                console.error(writeLog('Bark 提醒发送超时。'));
+                resolve();
+              });
+              req.on('error', (err) => {
+                console.error(writeLog(`Bark 提醒发送异常：${err.message}`));
+                resolve();
+              });
+              req.write(payload);
+              req.end();
+            });
+          }
+
+          async function failMissingAuth(reason) {
+            console.error(writeLog(`ERROR: ${reason}`));
+            await sendBarkAlert('微信读书挑战', reason, '缺少有效登录态');
+            process.exit(1);
+          }
+
+          (async () => {
+            const rawB64 = (process.env.WEREAD_COOKIES_B64 || '').replace(/\s+/g, '');
+            if (!rawB64) {
+              await failMissingAuth(
+                '缺少登录态：未配置或为空的 GitHub Secret WEREAD_COOKIES_B64，无法恢复 .weread/cookies.json。请先在本地扫码登录生成 .weread/cookies.json，base64 编码后配置到仓库 Secrets。'
+              );
+            }
+
+            if (rawB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(rawB64)) {
+              await failMissingAuth(
+                '登录态无效：GitHub Secret WEREAD_COOKIES_B64 不是有效的 base64 编码。请重新对 .weread/cookies.json 做 base64 编码后更新 Secret。'
+              );
+            }
+
+            const decoded = Buffer.from(rawB64, 'base64').toString('utf8');
+            let cookies;
+            try {
+              cookies = JSON.parse(decoded);
+            } catch (_) {
+              await failMissingAuth(
+                '登录态无效：WEREAD_COOKIES_B64 解码后不是合法 JSON。请确认编码的是 .weread/cookies.json 文件内容。'
+              );
+            }
+
+            if (
+              !Array.isArray(cookies) ||
+              cookies.length === 0 ||
+              !cookies.every((item) => item && typeof item === 'object' && typeof item.name === 'string' && typeof item.value === 'string')
+            ) {
+              await failMissingAuth(
+                '登录态无效：WEREAD_COOKIES_B64 解码后的 cookies 数组为空或格式不正确。请重新在本地扫码登录生成 .weread/cookies.json 后更新 Secret。'
+              );
+            }
+
+            fs.writeFileSync(cookiePath, JSON.stringify(cookies, null, 2), { encoding: 'utf8', mode: 0o600 });
+            console.log(writeLog(`已成功恢复登录态到 ${path.relative(process.cwd(), cookiePath)}（共 ${cookies.length} 条 cookie）。`));
+          })();
+          EOF
+
+      - name: Wait for Selenium service to be ready
+        id: wait_selenium
+        env:
+          SELENIUM_URL: http://127.0.0.1:4444
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const http = require('http');
+
+          const base = (process.env.SELENIUM_URL || 'http://127.0.0.1:4444').replace(/\/+$/, '');
+          const endpoints = [`${base}/status`, `${base}/wd/hub/status`];
+          const maxAttempts = 30;
+          const intervalMs = 2000;
+
+          function checkUrl(url) {
+            return new Promise((resolve) => {
+              const req = http.get(url, { timeout: 3000 }, (res) => {
+                let data = '';
+                res.on('data', (chunk) => { data += chunk; });
+                res.on('end', () => {
+                  try {
+                    const parsed = JSON.parse(data || '{}');
+                    const ready = Boolean(parsed?.value?.ready ?? parsed?.ready);
+                    resolve(res.statusCode >= 200 && res.statusCode < 300 && ready);
+                  } catch (_) {
+                    resolve(false);
+                  }
+                });
+              });
+              req.on('timeout', () => { req.destroy(); resolve(false); });
+              req.on('error', () => resolve(false));
+            });
+          }
+
+          (async () => {
+            for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+              for (const url of endpoints) {
+                if (await checkUrl(url)) {
+                  console.log(`Selenium is ready (${url}) on attempt ${attempt}.`);
+                  process.exit(0);
+                }
+              }
+              console.log(`Waiting for Selenium (${attempt}/${maxAttempts})...`);
+              await new Promise((r) => setTimeout(r, intervalMs));
+            }
+            console.error('ERROR: Selenium service did not become ready in time.');
+            process.exit(1);
+          })();
+          EOF
+
+      - name: Run WeRead Challenge
+        id: run_weread
+        env:
+          WEREAD_REMOTE_BROWSER: http://127.0.0.1:4444
+          WEREAD_DURATION: "68"
+          WEREAD_BROWSER: chrome
+          WEREAD_DATA_DIR: .weread
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_SERVER: ${{ secrets.BARK_SERVER }}
+        run: |
+          set -euo pipefail
+          [ -n "${BARK_KEY:-}" ] || unset BARK_KEY
+          [ -n "${BARK_SERVER:-}" ] || unset BARK_SERVER
+          node src/weread-challenge.js run
+
+      - name: Verify reading result and login state
+        id: verify_result
+        if: always() && steps.run_weread.outcome != 'skipped' && !cancelled()
+        env:
+          WEREAD_DATA_DIR: .weread
+          RUN_OUTCOME: ${{ steps.run_weread.outcome }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_SERVER: ${{ secrets.BARK_SERVER }}
+        run: |
+          set -euo pipefail
+          [ -n "${BARK_KEY:-}" ] || unset BARK_KEY
+          [ -n "${BARK_SERVER:-}" ] || unset BARK_SERVER
+          node - <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const http = require('http');
+          const https = require('https');
+
+          const dataDir = path.resolve(process.env.WEREAD_DATA_DIR || '.weread');
+          const logPath = path.join(dataDir, 'output.log');
+          const qrPath = path.join(dataDir, 'login.png');
+          const cookiePath = path.join(dataDir, 'cookies.json');
+          const runOutcome = process.env.RUN_OUTCOME || '';
+
+          const logContent = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+          const readingCompleted = logContent.includes('Reading completed.');
+          const loginFailed = logContent.includes('Failed to login.');
+          const hasLoginQr = fs.existsSync(qrPath);
+          const promptedLogin =
+            loginFailed ||
+            hasLoginQr ||
+            logContent.includes('QR code saved') ||
+            logContent.includes('Login link found');
+
+          function appendLog(message) {
+            fs.mkdirSync(dataDir, { recursive: true });
+            const line = `[ACTIONS][${new Date().toISOString()}]: ${message}`;
+            fs.appendFileSync(logPath, line + '\n', 'utf8');
+            return line;
+          }
+
+          async function sendBarkIfNeeded(title, body, subtitle, marker) {
+            const barkKey = (process.env.BARK_KEY || '').trim();
+            if (!barkKey) {
+              return;
+            }
+            if (marker) {
+              const markerIdx = logContent.lastIndexOf(marker);
+              if (markerIdx !== -1 && logContent.slice(markerIdx).includes('Bark推送发送成功')) {
+                console.log('脚本已发送失败 Bark 提醒，跳过重复推送。');
+                return;
+              }
+            }
+            const server = ((process.env.BARK_SERVER || '').trim() || 'https://api.day.app').replace(/\/+$/, '');
+            let targetUrl;
+            try {
+              targetUrl = new URL(`${server}/${encodeURIComponent(barkKey)}`);
+            } catch (_) {
+              return;
+            }
+            const payload = JSON.stringify({
+              title,
+              body,
+              subtitle,
+              group: 'WeRead-Challenge',
+              level: 'critical',
+              sound: 'alarm',
+            });
+            const client = targetUrl.protocol === 'https:' ? https : http;
+            await new Promise((resolve) => {
+              const req = client.request(
+                {
+                  hostname: targetUrl.hostname,
+                  port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
+                  path: targetUrl.pathname + targetUrl.search,
+                  method: 'POST',
+                  timeout: 10000,
+                  headers: {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Content-Length': Buffer.byteLength(payload),
+                    'User-Agent': 'WeRead-Actions/1.0',
+                  },
+                },
+                (res) => {
+                  res.resume();
+                  res.on('end', () => resolve());
+                }
+              );
+              req.on('timeout', () => { req.destroy(); resolve(); });
+              req.on('error', () => resolve());
+              req.write(payload);
+              req.end();
+            });
+          }
+
+          (async () => {
+            if (!readingCompleted && promptedLogin) {
+              const reason =
+                '登录态已过期或无效，需要重新扫码登录（已触发登录二维码流程，本次未完成阅读）。请查看本次运行上传的 login.png Artifact，并在本地重新扫码登录获取 .weread/cookies.json 后更新 GitHub Secret WEREAD_COOKIES_B64。';
+              console.error(appendLog(`ERROR: ${reason}`));
+              await sendBarkIfNeeded('微信读书挑战', reason, 'Cookies 过期需重登', 'Failed to login.');
+              process.exit(1);
+            }
+
+            if (!readingCompleted || runOutcome === 'failure') {
+              const reason =
+                '自动阅读流程未正常完成（output.log 中未检测到 "Reading completed."）。请下载 Artifact 中的 output.log 与截图排查原因。';
+              console.error(appendLog(`ERROR: ${reason}`));
+              if (logContent) {
+                const tail = logContent.trim().split(/\r?\n/).slice(-20).join('\n');
+                console.error('--- output.log (tail) ---\n' + tail);
+              }
+              await sendBarkIfNeeded('微信读书挑战', reason, '自动阅读失败', '开始收集诊断信息');
+              process.exit(1);
+            }
+
+            if (!fs.existsSync(cookiePath)) {
+              console.warn(appendLog('WARN: 阅读已完成，但未检测到更新后的 .weread/cookies.json。'));
+            } else {
+              console.log(appendLog('OK: 微信读书自动阅读已完成，日志与截图将作为 Artifact 上传，.weread/cookies.json 不会上传。'));
+            }
+          })();
+          EOF
+
+      - name: Inspect generated artifacts
+        id: check_artifacts
+        if: always()
+        run: |
+          if [ -d ".weread" ]; then
+            echo "has_data_dir=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_data_dir=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f ".weread/login.png" ]; then
+            echo "has_login_qr=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_login_qr=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload WeRead logs and screenshots (no cookies)
+        if: always() && steps.check_artifacts.outputs.has_data_dir == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: weread-run-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .weread/output.log
+            .weread/screenshot-*.png
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload login QR code artifact
+        if: always() && steps.check_artifacts.outputs.has_login_qr == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: weread-login-qr-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .weread/login.png
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn
