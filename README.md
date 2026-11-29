@@ -593,3 +593,70 @@ docker buildx build --platform linux/amd64,linux/arm64 -t docker.io/jqknono/were
 - 开源地址: [https://github.com/jqknono/weread-challenge-selenium](https://github.com/jqknono/weread-challenge-selenium)
 - 统计: [https://weread-challenge.techfetch.dev](https://weread-challenge.techfetch.dev)
 - 文章来源: [https://blog.techfetch.dev](https://blog.techfetch.dev/blog/2024/12/05/%E5%BE%AE%E4%BF%A1%E8%AF%BB%E4%B9%A6%E8%87%AA%E5%8A%A8%E6%89%93%E5%8D%A1%E5%88%B7%E6%97%B6%E9%95%BF/)
+
+## GitHub Actions 部署说明
+
+本仓库内置了 GitHub Actions 工作流 [`.github/workflows/weread-run.yml`](.github/workflows/weread-run.yml)，使用 `ubuntu-latest` + `selenium/standalone-chromium` 服务容器定时执行自动阅读（单次 68 分钟），并将 `.weread/` 下的日志、截图作为 Artifact 保留 7 天，**不含 `.weread/cookies.json`**，也不会将任何 cookies 提交回仓库。
+
+### 1. 使用已 fork 的仓库并推送代码
+
+> **安全提醒**：本仓库是公开 fork（`Leeeesun/weread-challenge-selenium`），Artifact 里不含 `cookies.json`，请勿自行把 cookies 文件提交进仓库或放进 Artifact。
+
+1. 本仓库已 fork 自上游 `jqknono/weread-challenge-selenium`，地址：`https://github.com/Leeeesun/weread-challenge-selenium`。
+2. 在本地将本项目推送到该 fork 的 `main` 分支：
+
+```bash
+git remote add origin https://github.com/Leeeesun/weread-challenge-selenium.git
+git push -u origin main
+```
+
+### 2. 本地首次登录并生成 `WEREAD_COOKIES_B64`
+
+GitHub Actions 无法直接交互扫码，需先在自己电脑上登录一次以生成 `.weread/cookies.json`：
+
+```bash
+npm ci
+WEREAD_DURATION=1 WEREAD_DATA_DIR=.weread node src/weread-challenge.js run
+```
+
+扫码登录成功并确认生成 `.weread/cookies.json` 后，将其转为单行 base64 字符串：
+
+```bash
+# Linux
+base64 -w 0 .weread/cookies.json
+
+# macOS
+base64 -i .weread/cookies.json | tr -d '\n'
+```
+
+```powershell
+# Windows PowerShell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes(".weread\cookies.json"))
+```
+
+### 3. 配置 GitHub Actions Secrets
+
+打开仓库的 **Settings > Secrets and variables > Actions > New repository secret**，添加以下 Secrets：
+
+| Secret 名称 | 是否必填 | 说明 |
+| --- | --- | --- |
+| `WEREAD_COOKIES_B64` | 必填 | 上一步对 `.weread/cookies.json` 做 base64 编码后粘贴的结果 |
+| `BARK_KEY` | 可选 | Bark 推送设备密钥；配置后会在启动、完成、登录态缺失/过期或异常时推送提醒 |
+| `BARK_SERVER` | 可选 | 自定义 Bark 服务器地址，不填默认使用 `https://api.day.app` |
+
+### 4. 手动触发验证
+
+1. 打开仓库的 **Actions** 页面，选择 **WeRead Challenge Auto Read**。
+2. 点击 **Run workflow** 手动触发一次。
+3. 查看运行日志：
+   - 若恢复 cookies 并成功登录，会看到 `已成功恢复登录态到 .weread/cookies.json`、`Successfully logged in.`、`Reading started...` 直到 `Reading completed.`。
+   - 若 cookies 缺失、格式错误或已过期需要扫码，任务会**明确失败**并在日志中写清原因；同时上传 `.weread/login.png` 二维码 Artifact（若存在）并触发 Bark 提醒（若已配置 `BARK_KEY`）。
+
+### 5. 定时规则与运维注意事项
+
+- **定时是 UTC 时间**：默认 cron 为 `0 */6 * * *`（UTC 00:00、06:00、12:00、18:00），对应**北京时间 08:00、14:00、20:00、02:00**。
+- **定时延迟**：GitHub Actions 免费/托管 runner 的 `schedule` 在高峰期可能晚 **几分钟到几十分钟** 启动，属正常现象。
+- **60 天无活动自动停用**：如果仓库连续 60 天没有任何 commit 或活动，GitHub 会自动暂停定时触发；届时需到 Actions 页面重新点击 Enable workflow，或推送一次空提交恢复。
+- **Cookies 过期处理**：当收到 Bark 登录失败提醒或 Actions 报错提示登录态过期时，请重新在本地执行一次登录生成新的 `.weread/cookies.json`，重新 base64 编码并更新仓库中的 `WEREAD_COOKIES_B64` Secret（也可查看当次失败运行的 `weread-login-qr-*` Artifact 确认二维码状态）。
+- **关于已有 Docker 发版工作流**：仓库保留了上游自带的 `docker-publish.yml` 和 `docker-dev-publish.yml`；未配置 DockerHub Secrets 时，push 到 `main` 可能触发 `docker-dev-publish.yml` 报错，这不影响 `weread-run.yml` 的正常定时运行。
+

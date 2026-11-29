@@ -1,3 +1,13 @@
 node_modules/
 data/
 .weread/
+*.log
+cookies.json
+*cookies*.json
+*cookies*.txt
+*cookies*.b64
+*.cookies
+login.png
+screenshot*.png
+.env
+.env.*
